@@ -1,10 +1,16 @@
-from typing import Dict
+import os
+import uuid
+from typing import Dict, Optional
 
 import torch
 from torch.multiprocessing import reductions
 
 from roll.platforms import current_platform
 from roll.utils.cuda_ipc_utils import MultiprocessingSerializer
+
+IPC_OP_INIT = "init"
+IPC_OP_REUSE = "reuse"
+IPC_OP_RELEASE = "release"
 
 MAX_SHARD_SIZE = 5_000_000_000  # 5GB
 
@@ -341,3 +347,125 @@ def serialize_named_weights(named_weights: list[tuple[str, torch.Tensor]], infer
 
     serialized_tensors = MultiprocessingSerializer.serialize({"bucket": bucket, "tensors_meta": tensors_meta})
     return serialized_tensors
+
+
+class CudaIPCBucketPool:
+    """Fixed double-buffered CUDA IPC pool for colocated weight updates.
+
+    Allocates at most ``num_slots`` contiguous ``int8`` CUDA buffers (default 2)
+    and exports each slot's CUDA IPC handle only once per update session. All
+    subsequent buckets overwrite the next available slot in-place via
+    ``torch.cat(..., out=...)`` and send only lightweight tensor metadata,
+    avoiding per-bucket ``cuMemExport``/``cuMemImport``/``cuMemMap`` contention.
+    """
+
+    def __init__(self, slot_capacity: int, num_slots: int = 2, session_id: Optional[str] = None) -> None:
+        """Initialize the reusable CUDA IPC bucket pool."""
+        if slot_capacity <= 0:
+            raise ValueError(f"slot_capacity must be positive, got {slot_capacity}")
+        if num_slots < 1:
+            raise ValueError(f"num_slots must be >= 1, got {num_slots}")
+        self.slot_capacity = int(slot_capacity)
+        self.num_slots = int(num_slots)
+        self.session_id = session_id or f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        self._slots: Dict[int, torch.Tensor] = {}
+        self._initialized_slots: set[int] = set()
+        self._next_slot = 0
+
+    def serialize_named_weights(
+        self,
+        named_weights: list[tuple[str, torch.Tensor]],
+        infer_strategy: str,
+    ) -> bytes | str:
+        """Pack named weights into the next reusable CUDA IPC slot and serialize the payload."""
+        if not named_weights:
+            raise ValueError("Cannot create empty tensor bucket")
+        if infer_strategy != "vllm" or not current_platform.is_cuda() or current_platform.is_rocm():
+            return serialize_named_weights(named_weights, infer_strategy=infer_strategy)
+
+        bucket_device = next(
+            (tensor.device for _, tensor in named_weights if tensor.device.type != "cpu"),
+            named_weights[0][1].device,
+        )
+        if bucket_device.type != "cuda":
+            return serialize_named_weights(named_weights, infer_strategy=infer_strategy)
+
+        tensors_meta = []
+        flattened_tensors = []
+        current_idx = 0
+        for name, tensor in named_weights:
+            if tensor.device != bucket_device:
+                tensor = tensor.to(bucket_device)
+            flattened = tensor.flatten().view(torch.int8)
+            numel = flattened.numel()
+            tensors_meta.append(
+                {
+                    "name": name,
+                    "shape": list(tensor.shape),
+                    "dtype": tensor.dtype,
+                    "start_idx": current_idx,
+                    "end_idx": current_idx + numel,
+                    "numel": numel,
+                }
+            )
+            flattened_tensors.append(flattened)
+            current_idx += numel
+
+        total_bytes = current_idx
+        if total_bytes == 0 or total_bytes > self.slot_capacity:
+            return serialize_named_weights(named_weights, infer_strategy=infer_strategy)
+
+        slot = self._next_slot
+        self._next_slot = (self._next_slot + 1) % self.num_slots
+
+        slot_buf = self._slots.get(slot)
+        reinit_slot = slot_buf is None or slot_buf.device != bucket_device
+        if reinit_slot:
+            slot_buf = torch.empty(self.slot_capacity, dtype=torch.int8, device=bucket_device)
+            self._slots[slot] = slot_buf
+            self._initialized_slots.discard(slot)
+
+        out_view = slot_buf[:total_bytes]
+        if len(flattened_tensors) == 1:
+            out_view.copy_(flattened_tensors[0])
+        else:
+            torch.cat(flattened_tensors, dim=0, out=out_view)
+        # Ensure writes into the shared IPC buffer are visible before the receiver copies.
+        torch.cuda.current_stream(bucket_device).synchronize()
+
+        if slot not in self._initialized_slots:
+            monkey_patch_torch_reductions()
+            self._initialized_slots.add(slot)
+            return MultiprocessingSerializer.serialize(
+                {
+                    "_ipc_op": IPC_OP_INIT,
+                    "session_id": self.session_id,
+                    "slot": slot,
+                    "bucket": slot_buf,
+                    "tensors_meta": tensors_meta,
+                }
+            )
+
+        return MultiprocessingSerializer.serialize(
+            {
+                "_ipc_op": IPC_OP_REUSE,
+                "session_id": self.session_id,
+                "slot": slot,
+                "tensors_meta": tensors_meta,
+            }
+        )
+
+    def build_release_payload(self) -> bytes:
+        """Build a serialized control payload instructing the receiver to drop cached IPC slots."""
+        return MultiprocessingSerializer.serialize(
+            {
+                "_ipc_op": IPC_OP_RELEASE,
+                "session_id": self.session_id,
+            }
+        )
+
+    def clear(self) -> None:
+        """Release all local CUDA slot buffers and reset session slot state."""
+        self._slots.clear()
+        self._initialized_slots.clear()
+        self._next_slot = 0
