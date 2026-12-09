@@ -1,3 +1,4 @@
+import gc
 import math
 import os
 import random
@@ -1688,7 +1689,7 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
         if include is None or OffloadStateType.model_params in include:
             reload_megatron_no_grad_module(model_chunks=self.model.get_models(), backend=backend)
 
-    def offload_states(self, include=None):
+    def offload_states(self, include=None) -> None:
         """Offload states to backend."""
         backend = self._get_offload_backend()
         key_prefix = self._get_offload_key_prefix()
@@ -1696,24 +1697,36 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
         self.optimizer._offload_key_prefix = key_prefix
 
         megatron_include = _to_megatron_include(include)
+        did_offload = False
+        did_phase_boundary = False
 
         if megatron_include:
-            self.optimizer.offload_states(include=megatron_include)
+            res = self.optimizer.offload_states(include=megatron_include, _flush=False)
+            if isinstance(res, tuple):
+                opt_offloaded, opt_phase_boundary = res
+                did_offload = did_offload or opt_offloaded
+                did_phase_boundary = did_phase_boundary or opt_phase_boundary
+            else:
+                did_offload = True
+                did_phase_boundary = True
 
         if include is None or OffloadStateType.model_params in include:
-            offload_megatron_no_grad_module(
+            if offload_megatron_no_grad_module(
                 model_chunks=self.model.get_models(),
                 backend=backend,
                 key_prefix=key_prefix,
-            )
+            ):
+                did_offload = True
+                did_phase_boundary = True
 
-        # empty_cache only when GPU memory is being handed back (phase boundary),
-        # not on the per-iteration optimizer_states-only offload in train_step.
-        if include is None or any(
-            s in include for s in (OffloadStateType.model_params, OffloadStateType.other_params)
-        ):
-            RotaryEmbedding.forward.cache_clear()
-            current_platform.empty_cache()
+        if did_offload:
+            current_platform.synchronize()
+            # gc/empty_cache only when GPU memory is actually handed back (phase boundary),
+            # not on no-op calls or per-iteration optimizer_states-only offload in train_step.
+            if did_phase_boundary:
+                RotaryEmbedding.forward.cache_clear()
+                gc.collect()
+                current_platform.empty_cache()
 
         self._log_offload_summary()
 

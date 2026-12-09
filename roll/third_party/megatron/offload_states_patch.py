@@ -104,13 +104,36 @@ def _optimizer_replication_group(optimizer):
     return _replication_group(is_expert)
 
 
+def _flush_offloaded_states(did_offload: bool, is_phase_boundary: bool) -> None:
+    """Synchronize and reclaim cached memory only when states were actually offloaded."""
+    if not did_offload:
+        return
+    current_platform.synchronize()
+    if is_phase_boundary:
+        gc.collect()
+        current_platform.empty_cache()
+
+
 def chained_optimizers_offload_states(self: ChainedOptimizer,
                                       include: Container[MegatronOffloadStateType] = None,
-                                      ):
+                                      _flush: bool = True,
+                                      ) -> tuple[bool, bool]:
+    did_offload = False
+    did_phase_boundary = False
     for idx, sub_optimizer in enumerate(self.chained_optimizers):
         sub_optimizer._offload_backend = self._offload_backend
         sub_optimizer._offload_key_prefix = f"{self._offload_key_prefix}_chain{idx}"
-        sub_optimizer.offload_states(include=include)
+        res = sub_optimizer.offload_states(include=include, _flush=False)
+        if isinstance(res, tuple):
+            sub_offloaded, sub_phase_boundary = res
+            did_offload = did_offload or sub_offloaded
+            did_phase_boundary = did_phase_boundary or sub_phase_boundary
+        else:
+            did_offload = True
+            did_phase_boundary = True
+    if _flush:
+        _flush_offloaded_states(did_offload, is_phase_boundary=did_phase_boundary)
+    return did_offload, did_phase_boundary
 
 
 def chained_optimizers_reload_states(self: ChainedOptimizer,
@@ -129,12 +152,14 @@ def chained_optimizers_reload_states(self: ChainedOptimizer,
 
 def float16_optimizer_with_float16_params_offload_states(self: Float16OptimizerWithFloat16Params,
                                                          include: Container[MegatronOffloadStateType] = None,
-                                                         ):
+                                                         _flush: bool = True,
+                                                         ) -> tuple[bool, bool]:
     backend = self._offload_backend
     key_prefix = self._offload_key_prefix
     group = _optimizer_replication_group(self)
 
     self.offloaded_states = getattr(self, "offloaded_states", set())
+    did_offload = False
     if needs_offload(MegatronOffloadStateType.model_params, include, self.offloaded_states):
         float16_weights: List[Tensor] = [param for sub_group in self.float16_groups for param in sub_group]
         key = f"{key_prefix}_float16_model_weights"
@@ -145,6 +170,7 @@ def float16_optimizer_with_float16_params_offload_states(self: Float16OptimizerW
         self._offload_key_fp32_model = backend.put_tensors(key, fp32_weights, replicated_over=group)
 
         self.offloaded_states.add(MegatronOffloadStateType.model_params)
+        did_offload = True
 
     if needs_offload(MegatronOffloadStateType.other_params, include, self.offloaded_states):
         # offload grad
@@ -158,16 +184,18 @@ def float16_optimizer_with_float16_params_offload_states(self: Float16OptimizerW
         self._offload_key_fp32_master = backend.put_tensors(key, fp32_from_float16_weights, replicated_over=group)
 
         self.offloaded_states.add(MegatronOffloadStateType.other_params)
+        did_offload = True
 
     if needs_offload(MegatronOffloadStateType.optimizer_states, include, self.offloaded_states):
         # offload optimizer states
         adam_key = f"{key_prefix}_adam_states"
         offload_adam_states(self.optimizer, backend=backend, key=adam_key)
         self.offloaded_states.add(MegatronOffloadStateType.optimizer_states)
+        did_offload = True
 
-    current_platform.synchronize()
-    gc.collect()
-    current_platform.empty_cache()
+    if _flush:
+        _flush_offloaded_states(did_offload, is_phase_boundary=did_offload)
+    return did_offload, did_offload
 
 
 def float16_optimizer_with_float16_params_reload_states(self: Float16OptimizerWithFloat16Params,
@@ -261,11 +289,14 @@ def _restore_ddp_grad_buffers(optimizer, register_hooks: bool = True) -> None:
 
 def distributed_optimizer_offload_states(self: DistributedOptimizer,
                                          include: Container[MegatronOffloadStateType] = None,
-                                         ):
+                                         _flush: bool = True,
+                                         ) -> tuple[bool, bool]:
     backend = self._offload_backend
     key_prefix = self._offload_key_prefix
 
     self.offloaded_states = getattr(self, "offloaded_states", set())
+    did_offload = False
+    did_phase_boundary = False
 
     # Offload cold data first (FP32 master, Adam states) so that DDP buffer —
     # the hot data accessed 4× per step — is written last and stays warmest
@@ -288,6 +319,8 @@ def distributed_optimizer_offload_states(self: DistributedOptimizer,
             fp32_master_key, shard_fp32_from_float16_weights, replicated_over=False
         )
         self.offloaded_states.add(MegatronOffloadStateType.other_params)
+        did_offload = True
+        did_phase_boundary = True
 
     if needs_offload(MegatronOffloadStateType.optimizer_states, include, self.offloaded_states):
         # offload optimizer states (DP-sharded, same as main weights)
@@ -296,11 +329,14 @@ def distributed_optimizer_offload_states(self: DistributedOptimizer,
             backend.delete_tensors(adam_key, replicated_over=False)
         offload_adam_states(self.optimizer, backend=backend, key=adam_key)
         self.offloaded_states.add(MegatronOffloadStateType.optimizer_states)
+        did_offload = True
 
     # PUT DDP buffer last — most recent in LRU → stays in DRAM during eviction.
     if needs_offload(MegatronOffloadStateType.model_params, include, self.offloaded_states):
         _offload_ddp_buffers(self)
         self.offloaded_states.add(MegatronOffloadStateType.model_params)
+        did_offload = True
+        did_phase_boundary = True
 
     log_offload_debug(
         f"optimizer.offload_states backend={type(backend).__name__}",
@@ -308,18 +344,14 @@ def distributed_optimizer_offload_states(self: DistributedOptimizer,
         once_id=f"distopt_offload_{id(self)}",
     )
 
-    current_platform.synchronize()
-    # gc/empty_cache only at phase boundaries (model/other params leaving GPU,
-    # e.g. handing memory back to a colocated infer engine). The per-iteration
-    # optimizer_states-only offload skips them: empty_cache gives this process
-    # nothing (cached blocks are already reusable) and forces the next adam
-    # reload through driver cudaMalloc.
-    _phase_boundary = include is None or any(
-        s in include for s in (MegatronOffloadStateType.model_params, MegatronOffloadStateType.other_params)
-    )
-    if _phase_boundary:
-        gc.collect()
-        current_platform.empty_cache()
+    # gc/empty_cache only at phase boundaries when states were actually offloaded
+    # (model/other params leaving GPU, e.g. handing memory back to a colocated
+    # infer engine). No-op calls and per-iteration optimizer_states-only offload
+    # skip them: empty_cache gives this process nothing (cached blocks are already
+    # reusable) and forces the next adam reload through driver cudaMalloc.
+    if _flush:
+        _flush_offloaded_states(did_offload, is_phase_boundary=did_phase_boundary)
+    return did_offload, did_phase_boundary
 
 
 def distributed_optimizer_reload_states(self: DistributedOptimizer,
@@ -361,11 +393,14 @@ def distributed_optimizer_reload_states(self: DistributedOptimizer,
 
 def fp32_optimizer_offload_states(self: FP32Optimizer,
                                   include: Container[MegatronOffloadStateType] = None,
-                                  ):
+                                  _flush: bool = True,
+                                  ) -> tuple[bool, bool]:
     backend = self._offload_backend
     key_prefix = self._offload_key_prefix
 
     self.offloaded_states = getattr(self, "offloaded_states", set())
+    did_offload = False
+    did_phase_boundary = False
     if needs_offload(MegatronOffloadStateType.model_params, include, self.offloaded_states):
         group = _optimizer_replication_group(self)
         float32_weights: List[Tensor] = [param for sub_group in self.optimizer.param_groups for param in
@@ -374,6 +409,8 @@ def fp32_optimizer_offload_states(self: FP32Optimizer,
         self._offload_key_fp32_model = backend.put_tensors(key, float32_weights, replicated_over=group)
 
         self.offloaded_states.add(MegatronOffloadStateType.model_params)
+        did_offload = True
+        did_phase_boundary = True
 
     if needs_offload(MegatronOffloadStateType.other_params, include, self.offloaded_states):
         # offload grad
@@ -381,18 +418,18 @@ def fp32_optimizer_offload_states(self: FP32Optimizer,
         _release_ddp_grad_buffers(self)
 
         self.offloaded_states.add(MegatronOffloadStateType.other_params)
+        did_offload = True
+        did_phase_boundary = True
 
     if needs_offload(MegatronOffloadStateType.optimizer_states, include, self.offloaded_states):
         adam_key = f"{key_prefix}_adam_states"
         offload_adam_states(self.optimizer, backend=backend, key=adam_key)
         self.offloaded_states.add(MegatronOffloadStateType.optimizer_states)
+        did_offload = True
 
-    current_platform.synchronize()
-    if include is None or any(
-        s in include for s in (MegatronOffloadStateType.model_params, MegatronOffloadStateType.other_params)
-    ):
-        gc.collect()
-        current_platform.empty_cache()
+    if _flush:
+        _flush_offloaded_states(did_offload, is_phase_boundary=did_phase_boundary)
+    return did_offload, did_phase_boundary
 
 
 def fp32_optimizer_reload_states(self: FP32Optimizer,
@@ -469,8 +506,9 @@ def _get_no_grad_params_by_dtype(model_chunk) -> dict:
 def offload_megatron_no_grad_module(model_chunks: List[Union[DistributedDataParallel, MegatronModule]],
                                     backend=None,
                                     key_prefix: str = "",
-                                    ):
+                                    ) -> bool:
     """Offload grad=False parameters (embeddings, frozen layers, etc.)."""
+    did_offload = False
     for chunk_idx, model_chunk in enumerate(model_chunks):
         if isinstance(model_chunk, DistributedDataParallel):
             model_chunk = model_chunk.module
@@ -504,12 +542,14 @@ def offload_megatron_no_grad_module(model_chunks: List[Union[DistributedDataPara
 
         _clear_moe_dispatcher_state(model_chunk)
         model_chunk.offloaded_states.add(MegatronOffloadStateType.model_params)
+        did_offload = True
 
     log_offload_debug(
         f"offload_no_grad_module backend={type(backend).__name__}",
         store_stats=backend.get_stats() if backend is not None else None,
         once_id="no_grad_module",
     )
+    return did_offload
 
 
 def reload_megatron_no_grad_module(model_chunks: List[Union[DistributedDataParallel, MegatronModule]],
